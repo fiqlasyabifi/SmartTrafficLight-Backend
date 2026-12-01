@@ -10,7 +10,7 @@ Alur:
 
 PRIORITY dibuat ketika:
     - simulation.status == running
-    - live.status == MOVING
+    - live.status == MOVING atau WAITING
     - timestamp GPS valid dan segar
     - distance_remaining_m <= 150 meter
 
@@ -66,13 +66,35 @@ SERIAL_READ_TIMEOUT = 0.15
 SERIAL_RESPONSE_TIMEOUT = 4.0
 ESP32_BOOT_WAIT_SECONDS = 6.5
 
-STATUS_POLL_INTERVAL_SECONDS = 3.0
+STATUS_POLL_INTERVAL_SECONDS = 1.0
+ESP32_OFFLINE_AFTER_FAILED_POLLS = 3
 BACKEND_HEARTBEAT_INTERVAL_SECONDS = 10.0
 
 # Pemantauan GPS.
 AMBULANCE_SCAN_INTERVAL_SECONDS = 1.0
 MAX_GPS_DATA_AGE_SECONDS = 5.0
 PRIORITY_TRIGGER_DISTANCE_METERS = 150.0
+
+# Status GPS yang boleh memicu PRIORITY. WAITING = ambulans sudah di garis
+# henti menunggu hijau prioritas, jadi PRIORITY tetap harus dikirim/diulang.
+PRIORITY_TRIGGER_GPS_STATUSES = {"MOVING", "WAITING"}
+
+# Ulangi PRIORITY yang ditolak/gagal (mis. PRIORITY_BUSY) tiap N detik.
+PRIORITY_RETRY_INTERVAL_SECONDS = 2.0
+PRIORITY_MAX_RETRIES = 30
+NON_RETRYABLE_PRIORITY_ERRORS = {
+    "INVALID_OR_MISSING_GROUP",
+    "INVALID_GROUP",
+    "UNSUPPORTED_COMMAND",
+}
+
+# Tunda RELEASE setelah ARRIVED agar lampu tidak langsung kuning saat
+# ambulans masih di garis henti.
+RELEASE_DELAY_AFTER_ARRIVED_SECONDS = 3.0
+
+# PRIORITY yang menunggu di antrean lebih lama dari ini dianggap basi
+# (mis. sisa perintah sebelum backend restart) dan ditolak.
+PRIORITY_COMMAND_MAX_AGE_SECONDS = 10.0
 
 # Toleransi perbedaan jam Windows terhadap waktu server Firebase.
 # Umur antara -5 dan 0 detik tetap ditampilkan sebagai angka negatif,
@@ -188,9 +210,32 @@ def publish_esp32_status(
             "priority_active": response.get("priority_active", False),
             "priority_group": response.get("priority_group", "-"),
             "priority_hold": response.get("priority_hold", False),
+            "priority_stage": response.get("priority_stage", "NONE"),
+            "priority_pending_group": response.get(
+                "priority_pending_group", "-"
+            ),
             "updated_at": utc_now_iso(),
         }
     )
+
+
+# State lokal pemantau GPS (hanya di memori backend).
+priority_retry_state: dict[str, dict[str, Any]] = {}
+arrived_first_seen: dict[str, float] = {}
+
+
+def command_age_seconds(command_data: dict[str, Any]) -> float | None:
+    """Umur perintah dari created_at (ISO-8601 UTC), None bila tak terbaca."""
+    created = command_data.get("created_at")
+    if not isinstance(created, str):
+        return None
+    try:
+        created_dt = datetime.fromisoformat(created)
+        if created_dt.tzinfo is None:
+            created_dt = created_dt.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - created_dt).total_seconds()
+    except ValueError:
+        return None
 
 
 def update_session_simulation(
@@ -378,8 +423,43 @@ def monitor_ambulance_sessions(
             if group not in VALID_PRIORITY_GROUPS:
                 continue
 
-            # Tidak perlu RELEASE jika PRIORITY ditolak/gagal.
+            # PRIORITY ditolak/gagal: tidak perlu RELEASE, tetapi coba lagi
+            # selama ambulans masih berjalan/menunggu di dalam radius.
             if priority_status in {"rejected", "failed"}:
+                error_text = str(simulation.get("priority_error", "")).upper()
+                retry_key = f"{uid}:{started_at}"
+                state = priority_retry_state.setdefault(
+                    retry_key, {"count": 0, "last": 0.0}
+                )
+                try:
+                    distance_now = float(live.get("distance_remaining_m"))
+                except (TypeError, ValueError):
+                    distance_now = float("inf")
+
+                if (
+                    error_text not in NON_RETRYABLE_PRIORITY_ERRORS
+                    and state["count"] < PRIORITY_MAX_RETRIES
+                    and simulation_status == "running"
+                    and gps_status in PRIORITY_TRIGGER_GPS_STATUSES
+                    and distance_now <= PRIORITY_TRIGGER_DISTANCE_METERS
+                    and time.monotonic() - state["last"]
+                    >= PRIORITY_RETRY_INTERVAL_SECONDS
+                ):
+                    state["count"] += 1
+                    state["last"] = time.monotonic()
+                    # None = hapus kunci -> sesi dievaluasi ulang sebagai baru.
+                    update_session_simulation(
+                        sessions_ref,
+                        uid,
+                        priority_requested_for_started_at=None,
+                        priority_request_status="retry",
+                        priority_retry_count=state["count"],
+                    )
+                    log(
+                        f"[GPS] Retry PRIORITY UID {uid} "
+                        f"({state['count']}/{PRIORITY_MAX_RETRIES}), "
+                        f"alasan: {error_text or 'UNKNOWN'}"
+                    )
                 continue
 
             reason: str | None = None
@@ -418,6 +498,19 @@ def monitor_ambulance_sessions(
             elif age_seconds < -MAX_FUTURE_CLOCK_SKEW_SECONDS:
                 reason = "GPS_TIMESTAMP_INVALID"
 
+            arrived_key = f"{uid}:{started_at}"
+            if reason == "AMBULANCE_ARRIVED":
+                first_seen = arrived_first_seen.setdefault(
+                    arrived_key, time.monotonic()
+                )
+                if (
+                    time.monotonic() - first_seen
+                    < RELEASE_DELAY_AFTER_ARRIVED_SECONDS
+                ):
+                    reason = None
+            elif reason is not None:
+                arrived_first_seen.pop(arrived_key, None)
+
             if reason is not None:
                 create_release_command(
                     uid=uid,
@@ -437,7 +530,7 @@ def monitor_ambulance_sessions(
         if simulation_status != "running":
             continue
 
-        if gps_status != "MOVING":
+        if gps_status not in PRIORITY_TRIGGER_GPS_STATUSES:
             continue
 
         # Data GPS harus mempunyai timestamp, segar, dan tidak terlalu maju.
@@ -472,7 +565,10 @@ def monitor_ambulance_sessions(
             or simulation.get("target_traffic_light")
             or ""
         ).strip().upper()
-        group = TRAFFIC_LIGHT_TO_GROUP.get(traffic_light)
+        # Utamakan controller_group dari aplikasi; cadangan: peta lokal.
+        group = str(simulation.get("controller_group", "")).strip().upper()
+        if group not in VALID_PRIORITY_GROUPS:
+            group = TRAFFIC_LIGHT_TO_GROUP.get(traffic_light)
 
         if group is None:
             log(
@@ -652,6 +748,24 @@ def process_firebase_command(
         }
     )
 
+    if command == "PRIORITY":
+        age = command_age_seconds(command_data)
+        if age is not None and age > PRIORITY_COMMAND_MAX_AGE_SECONDS:
+            reject_firebase_command(
+                command_ref,
+                response_ref,
+                request_id,
+                command,
+                "COMMAND_EXPIRED",
+            )
+            update_session_simulation(
+                ambulance_sessions_ref,
+                command_data.get("ambulance_uid"),
+                priority_request_status="rejected",
+                priority_error="COMMAND_EXPIRED",
+            )
+            return
+
     if command not in ALLOWED_COMMANDS:
         reject_firebase_command(
             command_ref,
@@ -714,6 +828,7 @@ def process_firebase_command(
                     priority_request_status="queued",
                     priority_ack_at=utc_now_iso(),
                     priority_ack_group=group,
+                    priority_ack_status=response.get("status", "ACK"),
                 )
                 log(f"[BACKEND] PRIORITY kelompok {group} diterima ESP32.")
 
@@ -912,6 +1027,8 @@ def main() -> None:
             ambulance_scan_interval_seconds=AMBULANCE_SCAN_INTERVAL_SECONDS,
             priority_trigger_distance_m=PRIORITY_TRIGGER_DISTANCE_METERS,
             max_gps_age_seconds=MAX_GPS_DATA_AGE_SECONDS,
+            priority_retry_interval_seconds=PRIORITY_RETRY_INTERVAL_SECONDS,
+            release_delay_after_arrived_seconds=RELEASE_DELAY_AFTER_ARRIVED_SECONDS,
             max_future_clock_skew_seconds=MAX_FUTURE_CLOCK_SKEW_SECONDS,
             message=(
                 "Backend aktif, memantau GPS ambulans, "
@@ -920,6 +1037,7 @@ def main() -> None:
         )
 
         next_status_poll = 0.0
+        failed_status_polls = 0
         next_ambulance_scan = 0.0
         next_heartbeat = (
             time.monotonic() + BACKEND_HEARTBEAT_INTERVAL_SECONDS
@@ -985,6 +1103,7 @@ def main() -> None:
                         request_id=poll_id,
                     )
                     if response.get("type") == "ACK":
+                        failed_status_polls = 0
                         publish_esp32_status(esp32_status_ref, response)
                     else:
                         log(
@@ -992,10 +1111,18 @@ def main() -> None:
                             f"{response}"
                         )
                 except TimeoutError as error:
+                    failed_status_polls += 1
                     log(
                         "[BACKEND] Gagal memperbarui status ESP32: "
                         f"{error}"
                     )
+                    if failed_status_polls == ESP32_OFFLINE_AFTER_FAILED_POLLS:
+                        try:
+                            esp32_status_ref.update(
+                                {"online": False, "updated_at": utc_now_iso()}
+                            )
+                        except Exception as write_error:
+                            log(f"[FIREBASE] Gagal menulis offline: {write_error}")
 
                 next_status_poll = (
                     time.monotonic() + STATUS_POLL_INTERVAL_SECONDS
@@ -1044,6 +1171,14 @@ def main() -> None:
                 log("[SERIAL] Koneksi COM ditutup.")
             except Exception as error:
                 log(f"[SERIAL] Gagal menutup port: {error}")
+
+        if firebase_ready:
+            try:
+                db.reference("esp32/status").update(
+                    {"online": False, "updated_at": utc_now_iso()}
+                )
+            except Exception as error:
+                log(f"[FIREBASE] Gagal menandai ESP32 offline: {error}")
 
         if firebase_ready and backend_status_ref is not None:
             try:
